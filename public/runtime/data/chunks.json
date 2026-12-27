@@ -1,0 +1,38 @@
+{
+  "wings2-linux.zip": {
+    "totalSize": 15405982,
+    "sha256": "381c3ca66f3f4b10d731164b12efcf93f2f39c0187819604dbd34a9111a7e7cd",
+    "parts": [
+      {
+        "file": "wings2-linux.zip.part0",
+        "size": 4194304
+      },
+      {
+        "file": "wings2-linux.zip.part1",
+        "size": 4194304
+      },
+      {
+        "file": "wings2-linux.zip.part2",
+        "size": 4194304
+      },
+      {
+        "file": "wings2-linux.zip.part3",
+        "size": 2823070
+      }
+    ]
+  },
+  "wings2-linux-root.zip": {
+    "totalSize": 5979202,
+    "sha256": "ba920a0ab3b2b9795f3ea09c6f69ffcf3cbffb2b1a1a814ddf53673fc137d2d4",
+    "parts": [
+      {
+        "file": "wings2-linux-root.zip.part0",
+        "size": 4194304
+      },
+      {
+        "file": "wings2-linux-root.zip.part1",
+        "size": 1784898
+      }
+    ]
+  }
+}
