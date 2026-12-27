@@ -1,0 +1,6 @@
+{
+  "name": "Wings 2 — Native Browser Runtime",
+  "description": "Original Wings 2 (Miika Virpioja) native Linux binary running 100% client-side in the browser via Boxedwine WASM JIT and hardware WebGL2.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
