@@ -1,0 +1,890 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Wings 2 Native Runtime</title>
+  <style>
+    html, body {
+      height: 100%;
+      width: 100%;
+      margin: 0;
+      padding: 0;
+      overflow: hidden;
+      background: #06090f;
+    }
+    body {
+      display: flex;
+      flex-direction: column;
+    }
+    #loading, #controls, #console, #openModal, #openModalExe, #app > hr {
+      display: none !important;
+    }
+    #app {
+      box-sizing: border-box;
+      display: flex;
+      flex: 1 1 auto;
+      flex-direction: column;
+      min-height: 0;
+      width: 100%;
+      height: 100%;
+    }
+    #dropzone {
+      align-items: center;
+      box-sizing: border-box;
+      container-type: size;
+      display: flex;
+      flex: 1 1 auto;
+      justify-content: center;
+      min-height: 0;
+      overflow: hidden;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: #06090f;
+    }
+    div.emscripten_border {
+      --boxedwine-canvas-width: 800;
+      --boxedwine-canvas-height: 600;
+      --boxedwine-canvas-aspect: calc(var(--boxedwine-canvas-width) / var(--boxedwine-canvas-height));
+      aspect-ratio: var(--boxedwine-canvas-width) / var(--boxedwine-canvas-height);
+      border: 0;
+      box-sizing: border-box;
+      display: block;
+      line-height: 0;
+      margin: auto;
+      position: relative;
+      width: min(100%, calc(100vh * var(--boxedwine-canvas-aspect)));
+    }
+    @supports (width: 1cqw) {
+      div.emscripten_border {
+        width: min(100cqw, calc(100cqh * var(--boxedwine-canvas-aspect)));
+      }
+    }
+    /* No border or padding on canvas so X11 mouse coordinates stay 1:1 aligned */
+    canvas.emscripten {
+      border: 0 none;
+      outline: none;
+      height: 100%;
+      width: 100%;
+      display: block;
+      image-rendering: auto;
+    }
+    #canvas {
+      background-color: #000000;
+    }
+    div.emscripten_border > canvas.emscripten {
+      inset: 0;
+      position: absolute;
+    }
+    canvas.boxedwine-webgl-canvas {
+      pointer-events: none;
+      z-index: 1;
+    }
+  </style>
+</head>
+<body>
+  <div id="loading">
+    <figure id="spinner"><div class="spinner"></div></figure>
+    <div id="status">Downloading...</div>
+    <div><progress id="progress" max="100" value="0"></progress></div>
+  </div>
+  <div id="app">
+    <div id="controls">
+      <button onclick="start()" id="startbtn">Start</button>
+      <button onclick="buildGetFilesModal()" id="downloadbtn">Get File(s)</button>
+      <button onclick="saveJitModules()" id="savejitbtn">Save JIT Cache</button>
+      <select id="cdromdisc" onchange="insertCDRomDisc(Number(this.value))"></select>
+      <button onclick="ejectCDRomDisc()" id="cdromejectbtn">Eject</button>
+      <a href="#openModal" id="modalLink">Open</a>
+      <a href="#openModalExe" id="modalLinkExe">Open</a>
+      <input id="pointerLock" type="checkbox" />
+      <input id="showConsole" type="checkbox" />
+    </div>
+    <div id="dropzone">
+      <div class="emscripten_border">
+        <canvas class="emscripten" id="canvas" tabindex="0" oncontextmenu="event.preventDefault()"></canvas>
+        <canvas class="emscripten boxedwine-webgl-canvas" id="boxedwine-webgl-canvas-0" oncontextmenu="event.preventDefault()"></canvas>
+      </div>
+    </div>
+    <div id="console">
+      <textarea class="emscripten" id="output" rows="4"></textarea>
+    </div>
+    <div id="openModal"><div><a href="#close" class="close" onclick="closeGetFilesModal()">X</a><input id="selectedItem" readonly /><button onclick="extract()">Get</button><div id="tree"></div><div id="overlayRow"><button onclick="saveOverlay()">Save</button></div><h3 id="loadStatus"></h3></div></div>
+    <div id="openModalExe"><div><a href="#close" id="modalExeClick" onclick="closeGetFilesModal()">X</a><div id="message"></div><div id="items"></div></div></div>
+    <hr />
+  </div>
+
+  <script>
+    (function () {
+      const startTime = performance.now();
+      const audioContexts = [];
+      let isMuted = false;
+
+      // Track AudioContext instances so parent HUD can cleanly mute/unmute
+      const NativeAudioContext = window.AudioContext || window.webkitAudioContext;
+      if (NativeAudioContext) {
+        const WrappedAudioContext = function (...args) {
+          const ctx = new NativeAudioContext(...args);
+          audioContexts.push(ctx);
+          if (isMuted) {
+            ctx.suspend().catch(() => {});
+          }
+          return ctx;
+        };
+        WrappedAudioContext.prototype = NativeAudioContext.prototype;
+        Object.setPrototypeOf(WrappedAudioContext, NativeAudioContext);
+        window.AudioContext = WrappedAudioContext;
+        if (window.webkitAudioContext) window.webkitAudioContext = WrappedAudioContext;
+      }
+
+      // Suppress intrusive browser alerts inside iframe; forward to parent
+      window.alert = function (msg) {
+        post({ type: 'error', message: String(msg || 'Runtime alert') });
+      };
+
+      const runtimeMode = location.pathname.includes('/mt-jit/') ? 'mt-jit' : 'st-jit';
+      const qs = new URLSearchParams(location.search);
+      const appName = qs.get('app') || 'wings2-linux.zip';
+      const rootName = qs.get('root') || 'wings2-linux-root.zip';
+      const appBase = qs.get('appBase') || '../data/';
+      const rootBase = qs.get('rootBase') || '../data/';
+      const recentLogs = [];
+      function pushRecentLog(line) {
+        const clean = String(line || '').replace(/\s+/g, ' ').trim();
+        if (!clean) return;
+        recentLogs.push(clean.slice(0, 140));
+        if (recentLogs.length > 8) recentLogs.shift();
+      }
+
+      // Hook WebGL2 clear/drawArrays to measure genuine rendered FPS and detect Wine v1.4.0 menu readiness
+      let glClearCount = 0;
+      let glDrawCount = 0;
+      let glWindowStart = performance.now();
+      let glWindowClears = 0;
+      let glWindowDraws = 0;
+      let glGameFps = null;
+      let glDrawsPerClear = 0;
+      const origGetContext = HTMLCanvasElement.prototype.getContext;
+      HTMLCanvasElement.prototype.getContext = function (type, attrs) {
+        const ctx = origGetContext.call(this, type, attrs);
+        if (ctx && (type === 'webgl2' || type === 'webgl') && !ctx.__wings2GlHooked) {
+          ctx.__wings2GlHooked = true;
+          if (typeof ctx.clear === 'function') {
+            const origClear = ctx.clear.bind(ctx);
+            ctx.clear = function (mask) {
+              if (mask & 0x4000) {
+                glClearCount++;
+                glWindowClears++;
+              }
+              return origClear(mask);
+            };
+          }
+          if (typeof ctx.drawArrays === 'function') {
+            const origDrawArrays = ctx.drawArrays.bind(ctx);
+            ctx.drawArrays = function (mode, first, count) {
+              glDrawCount++;
+              glWindowDraws++;
+              return origDrawArrays(mode, first, count);
+            };
+          }
+        }
+        return ctx;
+      };
+
+      const state = {
+        phase: 'downloading',
+        runtimeMode,
+        mips: 0,
+        peakMips: 0,
+        memoryMb: 0,
+        presentFps: 0,
+        frameTimeMs: 0,
+        gameFps: null,
+        audioReady: false,
+        bootMs: null,
+        canvasWidth: 800,
+        canvasHeight: 600,
+        progressPct: 2,
+        statusText: 'Подключение и загрузка образов Wings 2…',
+        recentLogs: [],
+      };
+
+      function post(payload) {
+        try {
+          if (window.parent && window.parent !== window) {
+            window.parent.postMessage(Object.assign({ source: 'wings2-runtime' }, payload), '*');
+          }
+        } catch (_) {}
+      }
+
+      // Inlined v1.3.6 manifest so downloads start at t=0 without a chunks.json round-trip;
+      // v1.4.0 fetches its manifest dynamically from /api/v140/data/chunks.json
+      const INLINE_MANIFEST = {
+        'wings2-linux.zip': {
+          totalSize: 15405982,
+          parts: [
+            { file: 'wings2-linux.zip.part0', size: 4194304 },
+            { file: 'wings2-linux.zip.part1', size: 4194304 },
+            { file: 'wings2-linux.zip.part2', size: 4194304 },
+            { file: 'wings2-linux.zip.part3', size: 2823070 },
+          ],
+        },
+        'wings2-linux-root.zip': {
+          totalSize: 5979202,
+          parts: [
+            { file: 'wings2-linux-root.zip.part0', size: 4194304 },
+            { file: 'wings2-linux-root.zip.part1', size: 1784898 },
+          ],
+        },
+      };
+      const remoteManifestCache = {};
+      function loadManifestForBase(basePrefix) {
+        if (remoteManifestCache[basePrefix]) return remoteManifestCache[basePrefix];
+        remoteManifestCache[basePrefix] = fetch(basePrefix + 'chunks.json', { cache: 'no-store' })
+          .then((r) => {
+            if (!r.ok) throw new Error('chunks.json HTTP ' + r.status);
+            return r.json();
+          })
+          .then((json) => {
+            if (json && typeof json === 'object') {
+              let dynTotal = EXPECTED_WASM_BYTES;
+              if (json[appName] && json[appName].totalSize) dynTotal += json[appName].totalSize;
+              if (json[rootName] && json[rootName].totalSize) dynTotal += json[rootName].totalSize;
+              if (dynTotal > EXPECTED_WASM_BYTES) expectedTotalBytes = dynTotal;
+            }
+            return json || {};
+          });
+        return remoteManifestCache[basePrefix];
+      }
+
+      const EXPECTED_WASM_BYTES = runtimeMode === 'mt-jit' ? 4580225 : 4435381;
+      const archivePromises = {};
+      const chunkReceived = {};
+      let expectedTotalBytes = 15405982 + 5979202 + EXPECTED_WASM_BYTES;
+      let downloadComplete = false;
+      let liveMilestone = 'Загрузка WASM-движка и образов Wings 2…';
+
+      function updateDownloadProgress() {
+        if (downloadComplete) return;
+        let sum = 0;
+        for (const k in chunkReceived) sum += chunkReceived[k];
+        const total = Math.max(1, expectedTotalBytes);
+        const pct = Math.min(82, Math.max(3, Math.round((sum / total) * 80)));
+        state.progressPct = Math.max(state.progressPct, pct);
+        const mbDone = (sum / (1024 * 1024)).toFixed(1);
+        const mbTot = (total / (1024 * 1024)).toFixed(1);
+        liveMilestone = 'Загрузка: ' + mbDone + ' / ' + mbTot + ' МБ (' + Math.min(100, Math.round((sum / total) * 100)) + '%)';
+      }
+
+      function fetchOnce(url, key, credentials, stallMs) {
+        return new Promise((resolve, reject) => {
+          const controller = typeof AbortController === 'function' ? new AbortController() : null;
+          let timer = null;
+          let settled = false;
+          const finishErr = (err) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            reject(err);
+          };
+          const armTimer = (label) => {
+            if (!controller) return;
+            if (timer) clearTimeout(timer);
+            timer = setTimeout(() => {
+              controller.abort();
+              finishErr(new Error('fetch timeout (' + label + ', ' + Math.round(stallMs / 1000) + 'с)'));
+            }, stallMs);
+          };
+          armTimer('no-response');
+          fetch(url, {
+            method: 'GET',
+            credentials,
+            cache: 'no-store',
+            signal: controller ? controller.signal : undefined,
+          })
+            .then(async (resp) => {
+              armTimer('headers-ok-' + resp.status);
+              const ctype = (resp.headers.get('content-type') || '').toLowerCase();
+              if (!resp.ok) {
+                throw new Error('HTTP ' + resp.status + ' (' + (ctype || 'no-ct') + ')');
+              }
+              if (ctype.includes('text/html')) {
+                throw new Error('HTML вместо бинарного файла (HTTP ' + resp.status + ', возможен редирект авторизации)');
+              }
+              if (!resp.body || !resp.body.getReader) {
+                const ab = await resp.arrayBuffer();
+                chunkReceived[key] = ab.byteLength;
+                updateDownloadProgress();
+                if (timer) clearTimeout(timer);
+                if (!settled) {
+                  settled = true;
+                  resolve({ bytes: new Uint8Array(ab), status: resp.status, ctype, via: 'fetch' });
+                }
+                return;
+              }
+              const reader = resp.body.getReader();
+              const parts = [];
+              let got = 0;
+              while (true) {
+                armTimer('stream-' + got);
+                const { done, value } = await reader.read();
+                if (done) break;
+                parts.push(value);
+                got += value.byteLength;
+                chunkReceived[key] = got;
+                updateDownloadProgress();
+              }
+              const out = new Uint8Array(got);
+              let off = 0;
+              for (const p of parts) {
+                out.set(p, off);
+                off += p.byteLength;
+              }
+              if (timer) clearTimeout(timer);
+              if (!settled) {
+                settled = true;
+                resolve({ bytes: out, status: resp.status, ctype, via: 'fetch' });
+              }
+            })
+            .catch((err) => finishErr(err));
+        });
+      }
+
+      function xhrOnce(url, key, withCredentials, stallMs) {
+        return new Promise((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          let timer = null;
+          let settled = false;
+          const finishErr = (err) => {
+            if (settled) return;
+            settled = true;
+            if (timer) clearTimeout(timer);
+            try { xhr.abort(); } catch (_) {}
+            reject(err);
+          };
+          const armTimer = (label) => {
+            if (timer) clearTimeout(timer);
+            timer = setTimeout(() => {
+              finishErr(new Error('XHR timeout (' + label + ', ' + Math.round(stallMs / 1000) + 'с)'));
+            }, stallMs);
+          };
+          xhr.open('GET', url, true);
+          xhr.responseType = 'arraybuffer';
+          xhr.withCredentials = Boolean(withCredentials);
+          xhr.onprogress = (ev) => {
+            armTimer('progress-' + ev.loaded);
+            chunkReceived[key] = ev.loaded;
+            updateDownloadProgress();
+          };
+          xhr.onload = () => {
+            if (timer) clearTimeout(timer);
+            if (settled) return;
+            const ctype = (xhr.getResponseHeader('content-type') || '').toLowerCase();
+            if (xhr.status < 200 || xhr.status >= 300) {
+              settled = true;
+              reject(new Error('XHR HTTP ' + xhr.status + ' (' + (ctype || 'no-ct') + ')'));
+              return;
+            }
+            if (ctype.includes('text/html')) {
+              settled = true;
+              reject(new Error('XHR получил HTML вместо бинарного файла (HTTP ' + xhr.status + ')'));
+              return;
+            }
+            const buf = xhr.response;
+            if (!buf) {
+              settled = true;
+              reject(new Error('XHR вернул пустой ответ'));
+              return;
+            }
+            const bytes = new Uint8Array(buf);
+            chunkReceived[key] = bytes.byteLength;
+            updateDownloadProgress();
+            settled = true;
+            resolve({ bytes, status: xhr.status, ctype, via: 'xhr' });
+          };
+          xhr.onerror = () => finishErr(new Error('XHR сетевая ошибка (status=' + xhr.status + ')'));
+          xhr.onabort = () => finishErr(new Error('XHR отменён'));
+          armTimer('open');
+          xhr.send();
+        });
+      }
+
+      async function downloadBinaryResilient(url, key, label) {
+        const startedAt = performance.now();
+        const attempts = [
+          { kind: 'xhr', creds: false, stallMs: 12000, name: 'xhr' },
+          { kind: 'xhr', creds: true, stallMs: 12000, name: 'xhr+creds' },
+          { kind: 'fetch', creds: 'same-origin', stallMs: 10000, name: 'fetch' },
+        ];
+        const errors = [];
+        for (let i = 0; i < attempts.length; i++) {
+          const a = attempts[i];
+          try {
+            const res = a.kind === 'fetch'
+              ? await fetchOnce(url, key, a.creds, a.stallMs)
+              : await xhrOnce(url, key, a.creds, a.stallMs);
+            const sec = ((performance.now() - startedAt) / 1000).toFixed(1);
+            pushRecentLog(label + ' OK (' + res.via + ' ' + res.status + ', ' + (res.bytes.byteLength / (1024 * 1024)).toFixed(1) + ' МБ, ' + sec + 'с)');
+            return res.bytes;
+          } catch (err) {
+            const msg = err && err.message ? err.message : String(err);
+            errors.push(a.name + ': ' + msg);
+            if (i < attempts.length - 1) {
+              pushRecentLog(label + ': ' + a.name + ' сбой (' + msg.slice(0, 48) + '), пробую ' + attempts[i + 1].name + '…');
+              await new Promise((r) => setTimeout(r, 250));
+            }
+          }
+        }
+        throw new Error(
+          'Не удалось загрузить ' + label + ' (' + url + '). online=' + navigator.onLine + '. ' + errors.join(' | ')
+        );
+      }
+
+      // Shared download concurrency limiter so 42-part v1.4.0 archives never stall browser queues
+      let activeDownloads = 0;
+      const MAX_CONCURRENT_DOWNLOADS = 6;
+      const downloadQueue = [];
+      function scheduleDownload(url, key, label) {
+        return new Promise((resolve, reject) => {
+          const runNext = () => {
+            if (activeDownloads >= MAX_CONCURRENT_DOWNLOADS || downloadQueue.length === 0) return;
+            const job = downloadQueue.shift();
+            activeDownloads++;
+            downloadBinaryResilient(job.url, job.key, job.label)
+              .then(job.resolve, job.reject)
+              .finally(() => {
+                activeDownloads--;
+                runNext();
+              });
+          };
+          downloadQueue.push({ url, key, label, resolve, reject });
+          runNext();
+        });
+      }
+
+      function prefetchArchive(basePrefix, filename) {
+        if (archivePromises[filename]) return archivePromises[filename];
+        archivePromises[filename] = (async () => {
+          let entry = INLINE_MANIFEST[filename];
+          if (!entry) {
+            const remoteManifest = await loadManifestForBase(basePrefix);
+            entry = remoteManifest && remoteManifest[filename];
+          }
+          if (!entry || !Array.isArray(entry.parts)) {
+            return scheduleDownload(basePrefix + filename, filename, filename);
+          }
+          const buffers = await Promise.all(
+            entry.parts.map((part, idx) =>
+              scheduleDownload(
+                basePrefix + part.file,
+                part.file,
+                (filename.includes('root') ? 'rootfs.' : 'wings2.') + idx
+              )
+            )
+          );
+          const merged = new Uint8Array(entry.totalSize);
+          let offset = 0;
+          for (const b of buffers) {
+            merged.set(b, offset);
+            offset += b.byteLength;
+          }
+          if (merged.byteLength < 4 || merged[0] !== 0x50 || merged[1] !== 0x4b) {
+            throw new Error('Повреждённый ZIP-архив ' + filename + ' (ожидалась сигнатура PK)');
+          }
+          pushRecentLog('Архив ' + filename + ' собран (' + (merged.byteLength / (1024 * 1024)).toFixed(1) + ' МБ)');
+          return merged;
+        })();
+        return archivePromises[filename];
+      }
+
+      window.__wings2LoadArchive = function (basePrefix, filename) {
+        return prefetchArchive(basePrefix, filename);
+      };
+
+      // Download boxedwine.wasm explicitly with progress, magic check, and XHR->fetch fallback
+      const wasmPromise = scheduleDownload('boxedwine.wasm', 'boxedwine.wasm', 'boxedwine.wasm').then((bytes) => {
+        if (bytes.byteLength < 8 || bytes[0] !== 0x00 || bytes[1] !== 0x61 || bytes[2] !== 0x73 || bytes[3] !== 0x6d) {
+          throw new Error('boxedwine.wasm повреждён или подменён HTML (получено ' + bytes.byteLength + ' байт)');
+        }
+        return bytes;
+      });
+      window.__wings2WasmPromise = wasmPromise;
+
+      pushRecentLog('Старт загрузки WASM и образов ' + appName + ' (' + runtimeMode + ')…');
+      Promise.all([
+        wasmPromise,
+        prefetchArchive(appBase, appName),
+        prefetchArchive(rootBase, rootName),
+      ])
+        .then(() => {
+          downloadComplete = true;
+          state.progressPct = Math.max(state.progressPct, 85);
+          liveMilestone = 'Файлы загружены, запуск x86 WASM JIT…';
+          pushRecentLog('Все файлы загружены в память');
+        })
+        .catch((err) => {
+          const msg = err && err.message ? err.message : String(err);
+          pushRecentLog('ERR: ' + msg);
+          post({ type: 'error', message: msg });
+        });
+
+      window.__wings2AttachWasmHook = function () {
+        if (typeof Module !== 'object' || !Module || Module.__wings2WasmHooked) return;
+        Module.__wings2WasmHooked = true;
+        Module.instantiateWasm = function (info, successCallback) {
+          window.__wings2WasmPromise
+            .then((bytes) => {
+              pushRecentLog('Компиляция WASM (' + (bytes.byteLength / (1024 * 1024)).toFixed(1) + ' МБ)…');
+              return WebAssembly.instantiate(bytes, info);
+            })
+            .then((result) => {
+              pushRecentLog('WASM-модуль готов');
+              successCallback(result.instance, result.module);
+            })
+            .catch((err) => {
+              const msg = 'Ошибка запуска WebAssembly: ' + (err && err.message ? err.message : String(err));
+              pushRecentLog('ERR: ' + msg);
+              post({ type: 'error', message: msg });
+            });
+          return {};
+        };
+      };
+
+      // Measure real presented frame rate via rAF
+      let rafCount = 0;
+      let rafWindowStart = performance.now();
+      let lastRaf = rafWindowStart;
+      function tickRaf(now) {
+        const dt = now - lastRaf;
+        lastRaf = now;
+        rafCount++;
+        const elapsed = now - rafWindowStart;
+        if (elapsed >= 500) {
+          state.presentFps = Math.round((rafCount * 1000) / elapsed);
+          state.frameTimeMs = Number((elapsed / rafCount).toFixed(2));
+          rafCount = 0;
+          rafWindowStart = now;
+        }
+        requestAnimationFrame(tickRaf);
+      }
+      requestAnimationFrame(tickRaf);
+
+      function readStdout() {
+        try {
+          if (typeof FS === 'undefined') return '';
+          const path = '/root/app/wings2-linux.zip/home/username/.wine/dosdevices/c(_colon_)/files/bin/stdout.txt';
+          return FS.readFile(path, { encoding: 'utf8' }) || '';
+        } catch (_) {
+          return '';
+        }
+      }
+
+      let consoleMips = 0;
+      const origConsoleLog = console.log.bind(console);
+      console.log = function (...args) {
+        try {
+          const text = args.map((a) => String(a)).join(' ');
+          const m = text.match(/\[MIPS\][^\n]*raw=(\d+)/) || text.match(/(\d+)\s*MIPS/i);
+          if (m) {
+            const val = parseInt(m[1], 10);
+            if (Number.isFinite(val) && val > 0) consoleMips = val;
+          }
+          if (text.includes('running initial setup')) {
+            state.progressPct = Math.max(state.progressPct, 86);
+            liveMilestone = 'Инициализация Linux-окружения…';
+            pushRecentLog('WASM-движок инициализирован');
+          } else if (text.includes('File created://' + appName)) {
+            state.progressPct = Math.max(state.progressPct, 88);
+            liveMilestone = 'Образ ' + appName + ' смонтирован…';
+            pushRecentLog('Образ ' + appName + ' в памяти FS');
+          } else if (text.includes('Mounted ' + appName)) {
+            state.progressPct = Math.max(state.progressPct, 90);
+            liveMilestone = 'Файловая система игры готова…';
+            pushRecentLog('Смонтирован ' + appName);
+          } else if (text.includes('Launching "./Wings"')) {
+            state.progressPct = Math.max(state.progressPct, 92);
+            liveMilestone = 'Запуск нативного бинарника ./Wings…';
+            pushRecentLog('Запуск нативного процесса ./Wings');
+          } else if (text.includes('Showing Window')) {
+            state.progressPct = Math.max(state.progressPct, 95);
+            liveMilestone = 'Окно OpenGL → WebGL2 создано, загрузка графики и оружия…';
+            pushRecentLog('OpenGL 1.1 → WebGL2 (800×600) готов');
+          } else {
+            const blk = text.match(/compiledBlocks=(\d+)/);
+            if (blk) {
+              const count = parseInt(blk[1], 10);
+              state.progressPct = Math.min(99, Math.max(state.progressPct, 94 + Math.floor(count / 1200)));
+              liveMilestone = 'Компиляция x86 → WASM JIT (' + blk[1] + ' блоков)…';
+              pushRecentLog('JIT: скомпилировано ' + blk[1] + ' блоков x86');
+            }
+          }
+        } catch (_) {}
+        return origConsoleLog(...args);
+      };
+
+      const origConsoleError = console.error.bind(console);
+      console.error = function (...args) {
+        try {
+          const text = args.map((a) => String(a)).join(' ');
+          pushRecentLog('ERR: ' + text);
+          if (
+            text.includes('CompileError') ||
+            text.includes('LinkError') ||
+            text.includes('Out of memory') ||
+            text.includes('RangeError') ||
+            text.includes('Unable to load') ||
+            text.includes('Aborted(') ||
+            text.includes('failed to asynchronously prepare wasm')
+          ) {
+            post({ type: 'error', message: text.slice(0, 320) });
+          }
+        } catch (_) {}
+        return origConsoleError(...args);
+      };
+
+      function pollTelemetry() {
+        const outEl = document.getElementById('output');
+        const outText = outEl ? outEl.value : '';
+        state.statusText = liveMilestone;
+        state.recentLogs = recentLogs.slice(-6);
+
+        // Parse MIPS from document.title, console hook, or [MIPS] output line
+        const titleMips = document.title.match(/(\d+)\s*MIPS/i);
+        if (titleMips) {
+          state.mips = parseInt(titleMips[1], 10);
+        } else if (consoleMips > 0) {
+          state.mips = consoleMips;
+        } else {
+          const mipsLines = outText.match(/\[MIPS\][^\n]*raw=(\d+)/g);
+          if (mipsLines && mipsLines.length > 0) {
+            const last = mipsLines[mipsLines.length - 1];
+            const m = last.match(/raw=(\d+)/);
+            if (m) state.mips = parseInt(m[1], 10);
+          }
+        }
+        if (state.mips > state.peakMips) state.peakMips = state.mips;
+
+        // Parse memory MB
+        const titleMem = document.title.match(/(\d+)\s*MB/i);
+        if (titleMem) {
+          state.memoryMb = parseInt(titleMem[1], 10);
+        } else if (performance && performance.memory && performance.memory.usedJSHeapSize) {
+          state.memoryMb = Math.round(performance.memory.usedJSHeapSize / (1024 * 1024));
+        }
+
+        const glCanvas = document.getElementById('boxedwine-webgl-canvas-0');
+        if (glCanvas && glCanvas.width > 0 && glCanvas.height > 0) {
+          state.canvasWidth = glCanvas.width;
+          state.canvasHeight = glCanvas.height;
+        }
+
+        // Compute real WebGL2 glClear(0x4000) FPS over 1-second windows
+        const nowMs = performance.now();
+        const glElapsed = nowMs - glWindowStart;
+        if (glElapsed >= 1000 && glWindowClears > 0) {
+          glGameFps = Math.max(1, Math.round((glWindowClears * 1000) / glElapsed));
+          glDrawsPerClear = Math.round(glWindowDraws / glWindowClears);
+          glWindowClears = 0;
+          glWindowDraws = 0;
+          glWindowStart = nowMs;
+        } else if (glElapsed >= 2000) {
+          glWindowClears = 0;
+          glWindowDraws = 0;
+          glWindowStart = nowMs;
+        }
+
+        // Boxedwine delays enabling host audio until the first canvas mouse click;
+        // trigger a safe corner click once Wings 2 reaches event_loop() so menu music & SFX start immediately.
+        function getBwAudioSnapshot() {
+          try {
+            return typeof Module !== 'undefined' && Module && Module.boxedwineAudio && typeof Module.boxedwineAudio.snapshot === 'function'
+              ? Module.boxedwineAudio.snapshot()
+              : null;
+          } catch (_) {
+            return null;
+          }
+        }
+
+        const bwAudio = getBwAudioSnapshot();
+        const stdout = readStdout();
+        if (
+          (bwAudio && Array.isArray(bwAudio.devices) && bwAudio.devices.length > 0) ||
+          outText.includes('Audio output: AudioWorklet') ||
+          outText.includes('openAudio:')
+        ) {
+          state.audioReady = true;
+        }
+
+        if (stdout.includes('end - start_game()')) {
+          if (state.bootMs === null) {
+            state.bootMs = Math.round(performance.now() - startTime);
+          }
+          state.progressPct = 100;
+          state.phase = 'in_game';
+          if (!state.audioReady) triggerBoxedwineAudioUnlock();
+        } else if (stdout.includes('event_loop()')) {
+          if (state.bootMs === null) {
+            state.bootMs = Math.round(performance.now() - startTime);
+          }
+          state.progressPct = 100;
+          const afterLoop = stdout.slice(stdout.indexOf('event_loop()'));
+          if (
+            afterLoop.includes('Game initialized') ||
+            afterLoop.includes('pilot_t::') ||
+            afterLoop.includes('weapons/')
+          ) {
+            state.phase = 'loading_level';
+          } else {
+            state.phase = 'ready_menu';
+          }
+          if (!state.audioReady) triggerBoxedwineAudioUnlock();
+        } else if (stdout.includes('init_game()') || stdout.includes('set_video_mode()')) {
+          state.phase = 'loading_assets';
+          if (!state.audioReady && glCanvas && glCanvas.width > 0) triggerBoxedwineAudioUnlock();
+        } else if (outText.includes('Launching') || outText.includes('Showing Window')) {
+          state.phase = 'booting';
+          if (!state.audioReady && glCanvas && glCanvas.width > 0) triggerBoxedwineAudioUnlock();
+        }
+
+        const fpsMatches = stdout.match(/fps:\s*(\d+)/g);
+        if (fpsMatches && fpsMatches.length > 0) {
+          const lastFps = fpsMatches[fpsMatches.length - 1].match(/(\d+)/);
+          if (lastFps) state.gameFps = parseInt(lastFps[1], 10);
+        } else if (glGameFps !== null) {
+          state.gameFps = glGameFps;
+        }
+
+        post({
+          type: 'telemetry',
+          telemetry: Object.assign({}, state),
+        });
+      }
+
+      let audioUnlockAttempts = 0;
+      let lastAudioUnlockMs = 0;
+      function resumeAllAudioContexts() {
+        if (isMuted) return;
+        audioContexts.forEach((ctx) => {
+          if (ctx && ctx.state === 'suspended') ctx.resume().catch(() => {});
+        });
+        try {
+          if (typeof Module !== 'undefined' && Module && Module.boxedwineAudio && Module.boxedwineAudio.context) {
+            const bwCtx = Module.boxedwineAudio.context;
+            if (bwCtx.state === 'suspended') bwCtx.resume().catch(() => {});
+          }
+        } catch (_) {}
+      }
+
+      function triggerBoxedwineAudioUnlock() {
+        if (audioUnlockAttempts >= 3) return;
+        const now = performance.now();
+        if (now - lastAudioUnlockMs < 1500) return;
+        const targetCanvas =
+          document.getElementById('boxedwine-webgl-canvas-0') || document.getElementById('canvas');
+        if (!targetCanvas) return;
+        const r = targetCanvas.getBoundingClientRect();
+        if (!r || r.width < 16 || r.height < 16) return;
+        audioUnlockAttempts++;
+        lastAudioUnlockMs = now;
+        try {
+          // Boxedwine's capture listener on window checks coordinates against boxedwine-webgl-canvas-0's rect.
+          // Bottom-right corner is empty black margin in Wings 2's menu so clicking it never hits a menu button.
+          const cx = Math.floor(r.right - 8);
+          const cy = Math.floor(r.bottom - 8);
+          const downOpts = { bubbles: true, cancelable: true, button: 0, buttons: 1, clientX: cx, clientY: cy };
+          window.dispatchEvent(new MouseEvent('mousedown', downOpts));
+          setTimeout(() => {
+            window.dispatchEvent(new MouseEvent('mouseup', Object.assign({}, downOpts, { buttons: 0 })));
+            resumeAllAudioContexts();
+          }, 40);
+        } catch (_) {}
+      }
+
+      setInterval(pollTelemetry, 300);
+
+      // Focus canvas and unlock/resume WebAudio on any user interaction
+      window.addEventListener('pointerdown', () => {
+        const c = document.getElementById('canvas');
+        if (c) c.focus({ preventScroll: true });
+        resumeAllAudioContexts();
+      });
+      window.addEventListener('keydown', () => {
+        resumeAllAudioContexts();
+      });
+
+      window.addEventListener('error', (ev) => {
+        post({ type: 'error', message: ev.message || 'Unhandled runtime error' });
+      });
+
+      window.addEventListener('unhandledrejection', (ev) => {
+        const reason = ev && ev.reason ? (ev.reason.message || String(ev.reason)) : 'Unhandled runtime promise rejection';
+        post({ type: 'error', message: reason });
+      });
+
+      window.addEventListener('message', (ev) => {
+        const msg = ev.data;
+        if (!msg || msg.target !== 'wings2-runtime') return;
+        if (msg.type === 'focus') {
+          const c = document.getElementById('canvas');
+          if (c) c.focus({ preventScroll: true });
+        } else if (msg.type === 'mute') {
+          isMuted = true;
+          audioContexts.forEach((ctx) => ctx.suspend().catch(() => {}));
+          try {
+            if (typeof Module !== 'undefined' && Module && Module.boxedwineAudio && Module.boxedwineAudio.context) {
+              Module.boxedwineAudio.context.suspend().catch(() => {});
+            }
+          } catch (_) {}
+        } else if (msg.type === 'unmute') {
+          isMuted = false;
+          resumeAllAudioContexts();
+        } else if (msg.type === 'toggleFps') {
+          const c = document.getElementById('canvas') || window;
+          const down = new KeyboardEvent('keydown', { key: 'F5', code: 'F5', keyCode: 116, which: 116, bubbles: true });
+          const up = new KeyboardEvent('keyup', { key: 'F5', code: 'F5', keyCode: 116, which: 116, bubbles: true });
+          c.dispatchEvent(down);
+          setTimeout(() => c.dispatchEvent(up), 60);
+        } else if (msg.type === 'snapshotDiagnostics') {
+          const stdout = readStdout();
+          const outEl = document.getElementById('output');
+          post({
+            type: 'diagnostics',
+            telemetry: Object.assign({}, state),
+            stdoutTail: stdout.slice(-2000),
+            emulatorLogTail: outEl ? outEl.value.slice(-1500) : '',
+          });
+        }
+      });
+
+      // Expose read-only hook for automated verification tests
+      window.__wings2Runtime = {
+        getState: () => Object.assign({}, state),
+        getGlStats: () => ({ glClearCount, glDrawCount, glGameFps, glDrawsPerClear }),
+        getAudioSnapshot: () => {
+          try {
+            return typeof Module !== 'undefined' && Module && Module.boxedwineAudio && typeof Module.boxedwineAudio.snapshot === 'function'
+              ? Module.boxedwineAudio.snapshot()
+              : null;
+          } catch (_) {
+            return null;
+          }
+        },
+        getStdoutTail: () => readStdout().slice(-1500),
+      };
+      window.__wings2ScriptLoaded = function (name) {
+        pushRecentLog('Скрипт загружен: ' + name);
+      };
+      window.__wings2ScriptError = function (name) {
+        const msg = 'Не удалось загрузить скрипт рантайма ' + name + '. Проверьте сеть или откройте приложение в отдельной вкладке.';
+        pushRecentLog('ERR: ' + msg);
+        post({ type: 'error', message: msg });
+      };
+    })();
+  </script>
+  <script src="fsfs.js" onload="window.__wings2ScriptLoaded && window.__wings2ScriptLoaded('fsfs.js')" onerror="window.__wings2ScriptError && window.__wings2ScriptError('fsfs.js')"></script>
+  <script src="boxedwine-shell.js" onload="window.__wings2ScriptLoaded && window.__wings2ScriptLoaded('boxedwine-shell.js')" onerror="window.__wings2ScriptError && window.__wings2ScriptError('boxedwine-shell.js')"></script>
+  <script>window.__wings2AttachWasmHook && window.__wings2AttachWasmHook();</script>
+  <script src="boxedwine.js" onload="window.__wings2ScriptLoaded && window.__wings2ScriptLoaded('boxedwine.js')" onerror="window.__wings2ScriptError && window.__wings2ScriptError('boxedwine.js')"></script>
+</body>
+</html>
